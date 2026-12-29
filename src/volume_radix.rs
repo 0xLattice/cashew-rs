@@ -1,12 +1,11 @@
 //! Radix collections whose every internal edge is an independent Volume boundary.
-use crate::radix::Entry;
+use crate::radix::{eq, order, strip, Entry};
 use crate::{
     ContentSource, DagHeader, DagNode, Error, Header, MerkleDictionary, RadixNode, Transform,
     Volume,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
-use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "V:Serialize", deserialize = "V:Deserialize<'de>"))]
@@ -99,21 +98,6 @@ impl<V: Clone> VolumeMerkleDictionary<V> {
                 .collect(),
         }
     }
-}
-fn eq(a: &str, b: &str) -> bool {
-    a.nfc().eq(b.nfc())
-}
-fn strip<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
-    let mut offset = 0;
-    let mut keys = key.graphemes(true);
-    for p in prefix.graphemes(true) {
-        let k = keys.next()?;
-        if !eq(p, k) {
-            return None;
-        }
-        offset += k.len();
-    }
-    Some(&key[offset..])
 }
 fn get_node<'a, V: Serialize>(
     h: &'a Volume<VolumeRadixNode<V>>,
@@ -212,6 +196,14 @@ impl<V: Clone + Serialize + DeserializeOwned> VolumeMerkleDictionary<V> {
             &self.to_ordinary().resolve_key(key, source)?,
         ))
     }
+    pub fn resolve_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k str>,
+        source: &impl ContentSource,
+    ) -> Result<(Self, BTreeMap<String, V>), Error> {
+        let (tree, values) = self.to_ordinary().resolve_keys(keys, source)?;
+        Ok((Self::from_ordinary(&tree), values))
+    }
     pub fn resolve_all(&self, source: &impl ContentSource) -> Result<Self, Error> {
         Ok(Self::from_ordinary(
             &self.to_ordinary().resolve_all(source)?,
@@ -225,6 +217,14 @@ impl<V: Clone + Serialize + DeserializeOwned> VolumeMerkleDictionary<V> {
         Ok(Self::from_ordinary(
             &self.to_ordinary().prove_transforms(ops, source)?,
         ))
+    }
+    pub fn prove_and_transform(
+        &self,
+        ops: &BTreeMap<String, Transform<V>>,
+        source: &impl ContentSource,
+    ) -> Result<(Self, Self), Error> {
+        let (witness, after) = self.to_ordinary().prove_and_transform(ops, source)?;
+        Ok((Self::from_ordinary(&witness), Self::from_ordinary(&after)))
     }
 }
 impl<V: DagNode> DagNode for VolumeRadixNode<V> {
@@ -256,7 +256,7 @@ mod children_wire {
         s: S,
     ) -> Result<S::Ok, S::Error> {
         let mut sorted: Vec<_> = v.iter().collect();
-        sorted.sort_by(|a, b| a.key.nfc().cmp(b.key.nfc()));
+        sorted.sort_by(|a, b| order(&a.key, &b.key));
         sorted.serialize(s)
     }
     pub fn deserialize<'de, V, D: serde::Deserializer<'de>>(d: D) -> Result<Children<V>, D::Error> {

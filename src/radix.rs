@@ -39,16 +39,32 @@ fn first(s: &str) -> Result<&str, Error> {
         .next()
         .ok_or_else(|| Error::InvalidKey("empty key".into()))
 }
-fn eq(a: &str, b: &str) -> bool {
-    a.nfc().eq(b.nfc())
+/// ASCII is its own normal form, and each of its characters but a CR before an
+/// LF is a grapheme of its own.
+fn plain(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii() && b != b'\r')
+}
+pub(crate) fn order(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.cmp(b)
+    } else {
+        a.nfc().cmp(b.nfc())
+    }
+}
+pub(crate) fn eq(a: &str, b: &str) -> bool {
+    order(a, b).is_eq()
 }
 fn common(a: &str, b: &str) -> (usize, usize) {
+    if plain(a) && plain(b) {
+        let shared = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+        return (shared, shared);
+    }
     a.graphemes(true)
         .zip(b.graphemes(true))
         .take_while(|(a, b)| eq(a, b))
         .fold((0, 0), |(a, b), (x, y)| (a + x.len(), b + y.len()))
 }
-fn strip<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
     let (a, b) = common(prefix, key);
     if a == prefix.len() {
         Some(&key[b..])
@@ -72,25 +88,253 @@ fn loaded_with_keys<'a, V: Serialize>(
         .as_deref()
         .ok_or_else(|| Error::MissingContent(h.raw_cid.clone()))
 }
-fn rewrite<V: Serialize>(
-    old: &Header<RadixNode<V>>,
+fn commit<V: Serialize>(
+    encryption: Option<&crate::EncryptionInfo>,
     node: RadixNode<V>,
     keys: &dyn crate::KeyProvider,
 ) -> Result<Header<RadixNode<V>>, Error> {
-    if let Some(info) = &old.encryption_info {
-        Header::encrypted(node, &keys.key(&info.key_hash).ok_or(Error::Encryption)?)
-    } else {
-        Header::new(node)
+    match encryption {
+        Some(info) => Header::encrypted(node, &keys.key(&info.key_hash).ok_or(Error::Encryption)?),
+        None => Header::new(node),
     }
 }
 fn sort<V>(children: &mut [Entry<Header<RadixNode<V>>>]) {
-    children.sort_by(|a, b| a.key.nfc().cmp(b.key.nfc()))
+    children.sort_by(|a, b| order(&a.key, &b.key))
 }
 #[derive(Clone, Debug)]
 pub enum Transform<V> {
     Insert(V),
     Update(V),
     Delete,
+}
+type Load<'a, V> = dyn FnMut(&Header<RadixNode<V>>) -> Result<Arc<RadixNode<V>>, Error> + 'a;
+/// Operations under way on a dictionary. A node is loaded, and checked against
+/// its commitment, when the first of them comes to it; those they came to are
+/// committed to once, when all are done.
+struct Edit<V> {
+    count: usize,
+    children: Vec<Entry<Branch<V>>>,
+    loads: Vec<Loaded<V>>,
+}
+enum Branch<V> {
+    Closed(Header<RadixNode<V>>, Place),
+    Open(Box<Opened<V>>),
+}
+struct Opened<V> {
+    encryption_info: Option<crate::EncryptionInfo>,
+    prefix: String,
+    value: Option<V>,
+    children: Vec<Entry<Branch<V>>>,
+}
+/// Where a node was before any operation: which child of which loaded node.
+#[derive(Clone, Copy)]
+struct Place {
+    parent: Option<usize>,
+    child: usize,
+}
+struct Loaded<V> {
+    node: Arc<RadixNode<V>>,
+    place: Place,
+}
+fn closed<V: Clone>(
+    children: &[Entry<Header<RadixNode<V>>>],
+    parent: Option<usize>,
+) -> Vec<Entry<Branch<V>>> {
+    let place = |child| Place { parent, child };
+    let children = children.iter().enumerate();
+    children
+        .map(|(i, e)| Entry {
+            key: e.key.clone(),
+            value: Branch::Closed(e.value.clone(), place(i)),
+        })
+        .collect()
+}
+fn close<V: Serialize>(
+    children: Vec<Entry<Branch<V>>>,
+    keys: &dyn crate::KeyProvider,
+) -> Result<Vec<Entry<Header<RadixNode<V>>>>, Error> {
+    let mut closed = vec![];
+    for Entry { key, value } in children {
+        let value = match value {
+            Branch::Closed(header, _) => header,
+            Branch::Open(node) => {
+                let encryption = node.encryption_info;
+                let node = RadixNode {
+                    prefix: node.prefix,
+                    value: node.value,
+                    children: close(node.children, keys)?,
+                };
+                commit(encryption.as_ref(), node, keys)?
+            }
+        };
+        closed.push(Entry { key, value });
+    }
+    sort(&mut closed);
+    Ok(closed)
+}
+impl<V: Clone + Serialize> Edit<V> {
+    fn new(dictionary: &MerkleDictionary<V>) -> Self {
+        Self {
+            count: dictionary.count,
+            children: closed(&dictionary.children, None),
+            loads: vec![],
+        }
+    }
+    fn close(self, keys: &dyn crate::KeyProvider) -> Result<MerkleDictionary<V>, Error> {
+        Ok(MerkleDictionary {
+            count: self.count,
+            children: close(self.children, keys)?,
+        })
+    }
+    /// The dictionary before, with those nodes alone that were loaded.
+    fn witness(&self, before: &MerkleDictionary<V>) -> MerkleDictionary<V> {
+        let bare = |children: &[Entry<Header<RadixNode<V>>>]| -> Vec<_> {
+            let bare = children.iter().map(|e| Entry {
+                key: e.key.clone(),
+                value: e.value.removing_node(),
+            });
+            bare.collect()
+        };
+        let mut children = bare(&before.children);
+        let mut nodes: Vec<_> = self
+            .loads
+            .iter()
+            .map(|load| RadixNode {
+                prefix: load.node.prefix.clone(),
+                value: load.node.value.clone(),
+                children: bare(&load.node.children),
+            })
+            .collect();
+        // A node was loaded after the one it is a child of.
+        while let Some(node) = nodes.pop() {
+            let Place { parent, child } = self.loads[nodes.len()].place;
+            let siblings = parent.map_or(&mut children, |parent| &mut nodes[parent].children);
+            siblings[child].value.node = Some(Arc::new(node));
+        }
+        MerkleDictionary {
+            count: before.count,
+            children,
+        }
+    }
+    fn apply(&mut self, key: &str, op: &Transform<V>, load: &mut Load<'_, V>) -> Result<(), Error> {
+        let leading = first(key)?;
+        match self.children.iter().position(|e| eq(&e.key, leading)) {
+            Some(i) => {
+                if !mutate(&mut self.children[i].value, key, op, &mut self.loads, load)? {
+                    self.children.remove(i);
+                }
+            }
+            None => self.children.push(leaf(key, key, op)?),
+        }
+        let count = match op {
+            Transform::Insert(_) => self.count.checked_add(1),
+            Transform::Update(_) => Some(self.count),
+            Transform::Delete => self.count.checked_sub(1),
+        };
+        self.count = count.ok_or_else(|| Error::InvalidKey("count out of range".into()))?;
+        Ok(())
+    }
+}
+/// The new child `remaining` leads to, which only an insertion makes.
+fn leaf<V: Clone>(
+    key: &str,
+    remaining: &str,
+    op: &Transform<V>,
+) -> Result<Entry<Branch<V>>, Error> {
+    let Transform::Insert(value) = op else {
+        return Err(Error::InvalidKey(key.into()));
+    };
+    Ok(Entry {
+        key: first(remaining)?.into(),
+        value: Branch::Open(Box::new(Opened {
+            encryption_info: None,
+            prefix: remaining.into(),
+            value: Some(value.clone()),
+            children: vec![],
+        })),
+    })
+}
+fn open<'a, V: Clone>(
+    branch: &'a mut Branch<V>,
+    loads: &mut Vec<Loaded<V>>,
+    load: &mut Load<'_, V>,
+) -> Result<&'a mut Opened<V>, Error> {
+    if let Branch::Closed(header, place) = branch {
+        let (node, place) = (load(header)?, *place);
+        *branch = Branch::Open(Box::new(Opened {
+            encryption_info: header.encryption_info.clone(),
+            prefix: node.prefix.clone(),
+            value: node.value.clone(),
+            children: closed(&node.children, Some(loads.len())),
+        }));
+        loads.push(Loaded { node, place });
+    }
+    match branch {
+        Branch::Open(node) => Ok(node),
+        Branch::Closed(..) => unreachable!("opened above"),
+    }
+}
+/// Whether anything is left of the node.
+fn mutate<V: Clone>(
+    branch: &mut Branch<V>,
+    key: &str,
+    op: &Transform<V>,
+    loads: &mut Vec<Loaded<V>>,
+    load: &mut Load<'_, V>,
+) -> Result<bool, Error> {
+    let invalid = || Error::InvalidKey(key.into());
+    let node = open(branch, loads, load)?;
+    let (shared, key_shared) = common(&node.prefix, key);
+    let remaining = &key[key_shared..];
+    if shared < node.prefix.len() {
+        let Transform::Insert(value) = op else {
+            return Err(invalid());
+        };
+        let lower = Opened {
+            encryption_info: None,
+            prefix: node.prefix[shared..].into(),
+            value: node.value.take(),
+            children: std::mem::take(&mut node.children),
+        };
+        node.prefix = key[..key_shared].into();
+        node.children.push(Entry {
+            key: first(&lower.prefix)?.into(),
+            value: Branch::Open(Box::new(lower)),
+        });
+        if remaining.is_empty() {
+            node.value = Some(value.clone());
+        } else {
+            node.children.push(leaf(key, remaining, op)?);
+        }
+        return Ok(true);
+    }
+    if remaining.is_empty() {
+        node.value = match (op, &node.value) {
+            (Transform::Insert(v), None) | (Transform::Update(v), Some(_)) => Some(v.clone()),
+            (Transform::Delete, Some(_)) => None,
+            _ => return Err(invalid()),
+        };
+    } else {
+        let leading = first(remaining)?;
+        match node.children.iter().position(|e| eq(&e.key, leading)) {
+            Some(i) => {
+                if !mutate(&mut node.children[i].value, remaining, op, loads, load)? {
+                    node.children.remove(i);
+                }
+            }
+            None => node.children.push(leaf(remaining, remaining, op)?),
+        }
+    }
+    if node.value.is_none() && node.children.len() < 2 {
+        let Some(mut only) = node.children.pop() else {
+            return Ok(false);
+        };
+        let child = open(&mut only.value, loads, load)?;
+        node.prefix.push_str(&child.prefix);
+        node.value = child.value.take();
+        node.children = std::mem::take(&mut child.children);
+    }
+    Ok(true)
 }
 impl<V: Clone + Serialize> MerkleDictionary<V> {
     pub fn get(&self, key: &str) -> Result<Option<&V>, Error> {
@@ -131,60 +375,11 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
         op: Transform<V>,
         keys: &dyn crate::KeyProvider,
     ) -> Result<Self, Error> {
-        let leading = first(key)?;
-        let mut next = self.clone();
-        let position = next.children.iter().position(|e| eq(&e.key, leading));
-        match position {
-            Some(i) => match mutate(
-                loaded_with_keys(&next.children[i].value, keys)?,
-                key,
-                &op,
-                keys,
-            )? {
-                Some(node) => {
-                    next.children[i].value = rewrite(&next.children[i].value, node, keys)?
-                }
-                None => {
-                    next.children.remove(i);
-                }
-            },
-            None => match &op {
-                Transform::Insert(value) => next.children.push(Entry {
-                    key: leading.into(),
-                    value: Header::new(RadixNode {
-                        prefix: key.into(),
-                        value: Some(value.clone()),
-                        children: vec![],
-                    })?,
-                }),
-                _ => return Err(Error::InvalidKey(key.into())),
-            },
-        }
-        match op {
-            Transform::Insert(_) => {
-                next.count = next
-                    .count
-                    .checked_add(1)
-                    .ok_or_else(|| Error::InvalidKey("count overflow".into()))?
-            }
-            Transform::Delete => {
-                next.count = next
-                    .count
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::InvalidKey("count underflow".into()))?
-            }
-            _ => {}
-        }
-        sort(&mut next.children);
-        Ok(next)
+        self.transform_with_keys(&BTreeMap::from([(key.to_owned(), op)]), keys)
     }
     /// Batch operations are transactional: failed operations leave the original untouched.
     pub fn transform(&self, ops: &BTreeMap<String, Transform<V>>) -> Result<Self, Error> {
-        let mut result = self.clone();
-        for (k, v) in ops {
-            result = result.apply(k, v.clone())?;
-        }
-        Ok(result)
+        self.transform_with_keys(ops, &())
     }
     pub fn entries(&self) -> Result<BTreeMap<String, V>, Error> {
         let mut out = BTreeMap::new();
@@ -213,7 +408,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
             out: &mut Vec<(String, V)>,
         ) -> Result<(), Error> {
             let mut sorted: Vec<_> = children.iter().collect();
-            sorted.sort_by(|a, b| a.key.nfc().cmp(b.key.nfc()));
+            sorted.sort_by(|a, b| order(&a.key, &b.key));
             for e in sorted {
                 if out.len() >= limit {
                     break;
@@ -280,111 +475,6 @@ fn get_node<'a, V: Serialize>(
         None => Ok(None),
     }
 }
-fn mutate<V: Clone + Serialize>(
-    node: &RadixNode<V>,
-    key: &str,
-    op: &Transform<V>,
-    keys: &dyn crate::KeyProvider,
-) -> Result<Option<RadixNode<V>>, Error> {
-    let (shared, key_shared) = common(&node.prefix, key);
-    if shared < node.prefix.len() {
-        let Transform::Insert(value) = op else {
-            return Err(Error::InvalidKey(key.into()));
-        };
-        let mut previous = node.clone();
-        previous.prefix = previous.prefix[shared..].into();
-        let child = Entry {
-            key: first(&previous.prefix)?.into(),
-            value: Header::new(previous)?,
-        };
-        let mut parent = RadixNode {
-            prefix: key[..key_shared].into(),
-            value: None,
-            children: vec![child],
-        };
-        if key_shared == key.len() {
-            parent.value = Some(value.clone())
-        } else {
-            let remaining = &key[key_shared..];
-            parent.children.push(Entry {
-                key: first(remaining)?.into(),
-                value: Header::new(RadixNode {
-                    prefix: remaining.into(),
-                    value: Some(value.clone()),
-                    children: vec![],
-                })?,
-            });
-        }
-        sort(&mut parent.children);
-        return Ok(Some(parent));
-    }
-    let mut next = node.clone();
-    let remaining = &key[key_shared..];
-    if remaining.is_empty() {
-        match op {
-            Transform::Insert(v) => {
-                if next.value.is_some() {
-                    return Err(Error::InvalidKey(key.into()));
-                }
-                next.value = Some(v.clone())
-            }
-            Transform::Update(v) => {
-                if next.value.is_none() {
-                    return Err(Error::InvalidKey(key.into()));
-                }
-                next.value = Some(v.clone())
-            }
-            Transform::Delete => {
-                if next.value.is_none() {
-                    return Err(Error::InvalidKey(key.into()));
-                }
-                next.value = None
-            }
-        }
-    } else {
-        let leading = first(remaining)?;
-        if let Some(i) = next.children.iter().position(|e| eq(&e.key, leading)) {
-            match mutate(
-                loaded_with_keys(&next.children[i].value, keys)?,
-                remaining,
-                op,
-                keys,
-            )? {
-                Some(n) => next.children[i].value = rewrite(&next.children[i].value, n, keys)?,
-                None => {
-                    next.children.remove(i);
-                }
-            }
-        } else {
-            let Transform::Insert(value) = op else {
-                return Err(Error::InvalidKey(key.into()));
-            };
-            next.children.push(Entry {
-                key: leading.into(),
-                value: Header::new(RadixNode {
-                    prefix: remaining.into(),
-                    value: Some(value.clone()),
-                    children: vec![],
-                })?,
-            });
-        }
-    }
-    if next.value.is_none() {
-        if next.children.is_empty() {
-            return Ok(None);
-        }
-        if next.children.len() == 1 {
-            let child = loaded_with_keys(&next.children[0].value, keys)?;
-            return Ok(Some(RadixNode {
-                prefix: next.prefix + &child.prefix,
-                value: child.value.clone(),
-                children: child.children.clone(),
-            }));
-        }
-    }
-    sort(&mut next.children);
-    Ok(Some(next))
-}
 fn collect<V: Clone + Serialize>(
     node: &RadixNode<V>,
     prefix: &str,
@@ -446,6 +536,60 @@ impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
         }
         Ok(out)
     }
+    /// `resolve_key` for each of `keys`, and the values they have. A node that
+    /// many of them share is loaded and checked once.
+    pub fn resolve_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k str>,
+        source: &impl ContentSource,
+    ) -> Result<(Self, BTreeMap<String, V>), Error> {
+        let mut out = self.clone();
+        let mut values = BTreeMap::new();
+        let keys = keys.into_iter().map(|key| (key, key)).collect();
+        resolve_children(&mut out.children, keys, source, &mut values)?;
+        Ok((out, values))
+    }
+}
+/// `keys` in full, each with what is left of it here.
+fn resolve_children<V: Clone + Serialize + DeserializeOwned>(
+    children: &mut [Entry<Header<RadixNode<V>>>],
+    keys: Vec<(&str, &str)>,
+    source: &impl ContentSource,
+    values: &mut BTreeMap<String, V>,
+) -> Result<(), Error> {
+    let mut below: Vec<(usize, Vec<(&str, &str)>)> = vec![];
+    for (key, remaining) in keys {
+        let Ok(leading) = first(remaining) else {
+            continue;
+        };
+        let Some(child) = children.iter().position(|e| eq(&e.key, leading)) else {
+            continue;
+        };
+        match below.iter_mut().find(|(i, _)| *i == child) {
+            Some((_, keys)) => keys.push((key, remaining)),
+            None => below.push((child, vec![(key, remaining)])),
+        }
+    }
+    for (child, keys) in below {
+        let header = &mut children[child].value;
+        *header = header.resolve(source, None)?;
+        let mut node = RadixNode::clone(header.node.as_deref().unwrap());
+        let mut deeper = vec![];
+        for (key, remaining) in keys {
+            match strip(remaining, &node.prefix) {
+                Some("") => {
+                    if let Some(value) = &node.value {
+                        values.insert(key.to_owned(), value.clone());
+                    }
+                }
+                Some(rest) => deeper.push((key, rest)),
+                None => {}
+            }
+        }
+        resolve_children(&mut node.children, deeper, source, values)?;
+        header.node = Some(Arc::new(node));
+    }
+    Ok(())
 }
 fn resolve_node<V: Clone + Serialize + DeserializeOwned>(
     h: &Header<RadixNode<V>>,
@@ -537,7 +681,7 @@ mod children_wire {
         s: S,
     ) -> Result<S::Ok, S::Error> {
         let mut sorted: Vec<_> = v.iter().collect();
-        sorted.sort_by(|a, b| a.key.nfc().cmp(b.key.nfc()));
+        sorted.sort_by(|a, b| order(&a.key, &b.key));
         sorted.serialize(s)
     }
     pub fn deserialize<'de, V, D: serde::Deserializer<'de>>(d: D) -> Result<Children<V>, D::Error> {
@@ -560,54 +704,34 @@ mod children_wire {
 
 impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
     /// Produce a sparse write witness including every sibling needed for canonical collapse.
-    /// Missing-node faults during a dry-run reveal the exact authenticated frontier needed.
     pub fn prove_transforms(
         &self,
         ops: &BTreeMap<String, Transform<V>>,
         source: &impl ContentSource,
     ) -> Result<Self, Error> {
-        let mut witness = self.clone();
-        for e in &mut witness.children {
-            e.value = e.value.removing_node()
-        }
-        loop {
-            match witness.transform(ops) {
-                Ok(_) => return Ok(witness),
-                Err(Error::MissingContent(cid)) => {
-                    let mut found = false;
-                    for e in &mut witness.children {
-                        found |= hydrate_cid(&mut e.value, &cid, source)?
-                    }
-                    if !found {
-                        return Err(Error::MissingContent(cid));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        Ok(self.edit(ops, source)?.witness(self))
     }
-}
-fn hydrate_cid<V: Clone + Serialize + DeserializeOwned>(
-    h: &mut Header<RadixNode<V>>,
-    cid: &str,
-    source: &impl ContentSource,
-) -> Result<bool, Error> {
-    if h.raw_cid == cid && h.node.is_none() {
-        *h = h.resolve(source, None)?;
-        return Ok(true);
+    /// The same witness, and what the operations make of it.
+    pub fn prove_and_transform(
+        &self,
+        ops: &BTreeMap<String, Transform<V>>,
+        source: &impl ContentSource,
+    ) -> Result<(Self, Self), Error> {
+        let edit = self.edit(ops, source)?;
+        Ok((edit.witness(self), edit.close(&())?))
     }
-    if let Some(node) = &h.node {
-        let mut n = node.as_ref().clone();
-        let mut found = false;
-        for e in &mut n.children {
-            found |= hydrate_cid(&mut e.value, cid, source)?
+    fn edit(
+        &self,
+        ops: &BTreeMap<String, Transform<V>>,
+        source: &impl ContentSource,
+    ) -> Result<Edit<V>, Error> {
+        let mut load = |h: &Header<RadixNode<V>>| Ok(h.resolve(source, None)?.node.unwrap());
+        let mut edit = Edit::new(self);
+        for (key, op) in ops {
+            edit.apply(key, op, &mut load)?;
         }
-        if found {
-            h.node = Some(Arc::new(n))
-        }
-        return Ok(found);
+        Ok(edit)
     }
-    Ok(false)
 }
 #[cfg(test)]
 mod write_witness_tests {
@@ -690,11 +814,15 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
         ops: &BTreeMap<String, Transform<V>>,
         keys: &dyn crate::KeyProvider,
     ) -> Result<Self, Error> {
-        let mut result = self.clone();
-        for (k, v) in ops {
-            result = result.apply_with_keys(k, v.clone(), keys)?
+        let mut load = |h: &Header<RadixNode<V>>| {
+            loaded_with_keys(h, keys)?;
+            Ok(h.node.clone().unwrap())
+        };
+        let mut edit = Edit::new(self);
+        for (key, op) in ops {
+            edit.apply(key, op, &mut load)?;
         }
-        Ok(result)
+        edit.close(keys)
     }
     /// Encrypt radix structure selected by full key prefixes. Longer prefix overrides win.
     /// Leaf Header values are independently encrypted through `map_values_with_keys`.
@@ -725,7 +853,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
             if let Some(key) = selected {
                 Header::encrypted(node, key)
             } else if changed {
-                rewrite(h, node, keys)
+                commit(h.encryption_info.as_ref(), node, keys)
             } else {
                 Ok(h.clone())
             }
@@ -761,7 +889,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
                 out.node = Some(Arc::new(node));
                 Ok(out)
             } else {
-                rewrite(h, node, keys)
+                commit(h.encryption_info.as_ref(), node, keys)
             }
         }
         let mut out = self.clone();
