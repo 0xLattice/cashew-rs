@@ -58,8 +58,14 @@ pub enum Error {
 
 /// Runs one more level of a descent, however deep it already is: a tree is as
 /// deep as its longest key, and the thread's own stack is not.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn deep<R>(descend: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(128 << 10, 4 << 20, descend)
+}
+/// There the stack is the engine's, and is not this code's to grow.
+#[cfg(target_arch = "wasm32")]
+pub fn deep<R>(descend: impl FnOnce() -> R) -> R {
+    descend()
 }
 pub fn canonical_cid(raw: &str) -> Result<String, Error> {
     Ok(raw
