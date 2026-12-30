@@ -201,8 +201,8 @@ pub async fn resolve_dictionary<V: Clone + serde::Serialize + serde::de::Deseria
         let batch = verified_batch(source, frontier).await?;
         let mut next = BTreeSet::new();
         for (cid, bytes) in batch {
-            let node: crate::RadixNode<V> = cbor::decode(&bytes)?;
-            for e in node.children {
+            let mut node: crate::RadixNode<V> = cbor::decode(&bytes)?;
+            for e in std::mem::take(&mut node.children) {
                 if !loaded.contains_key(&e.value.raw_cid) {
                     next.insert(e.value.raw_cid);
                 }

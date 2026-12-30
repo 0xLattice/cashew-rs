@@ -16,6 +16,16 @@ pub struct VolumeRadixNode<V> {
     #[serde(with = "children_wire")]
     pub children: Vec<Entry<Volume<VolumeRadixNode<V>>>>,
 }
+impl<V> Drop for VolumeRadixNode<V> {
+    fn drop(&mut self) {
+        let mut below = std::mem::take(&mut self.children);
+        while let Some(entry) = below.pop() {
+            if let Some(mut node) = entry.value.0.node.and_then(Arc::into_inner) {
+                below.append(&mut node.children);
+            }
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct VolumeMerkleDictionary<V> {
@@ -44,7 +54,7 @@ fn ordinary_header<V: Clone>(h: &Volume<VolumeRadixNode<V>>) -> Header<RadixNode
                     .iter()
                     .map(|e| Entry {
                         key: e.key.clone(),
-                        value: ordinary_header(&e.value),
+                        value: crate::deep(|| ordinary_header(&e.value)),
                     })
                     .collect(),
             })
@@ -64,7 +74,7 @@ fn volume_header<V: Clone>(h: &Header<RadixNode<V>>) -> Volume<VolumeRadixNode<V
                     .iter()
                     .map(|e| Entry {
                         key: e.key.clone(),
-                        value: volume_header(&e.value),
+                        value: crate::deep(|| volume_header(&e.value)),
                     })
                     .collect(),
             })
@@ -116,7 +126,7 @@ fn get_node<'a, V: Serialize>(
     }
     let first = rest.graphemes(true).next().unwrap();
     if let Some(e) = node.children.iter().find(|e| eq(&e.key, first)) {
-        get_node(&e.value, rest)
+        crate::deep(|| get_node(&e.value, rest))
     } else {
         Ok(None)
     }

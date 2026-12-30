@@ -56,6 +56,11 @@ pub enum Error {
     MissingContent(String),
 }
 
+/// Runs one more level of a descent, however deep it already is: a tree is as
+/// deep as its longest key, and the thread's own stack is not.
+pub fn deep<R>(descend: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 << 10, 4 << 20, descend)
+}
 pub fn canonical_cid(raw: &str) -> Result<String, Error> {
     Ok(raw
         .parse::<Cid>()

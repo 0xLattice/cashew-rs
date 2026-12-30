@@ -788,7 +788,7 @@ impl<V: PlatformValue> PlatformNode for crate::VolumeMerkleDictionary<V> {
                     .keys()
                     .any(|k| k.nfc().collect::<String>().starts_with(&next))
                 {
-                    walk(&e.value, &path, p, keys, out)?;
+                    crate::deep(|| walk(&e.value, &path, p, keys, out))?;
                 }
             }
             Ok(())

@@ -113,7 +113,7 @@ pub fn diff_headers(
                     ModifiedEntry {
                         old: h.cid().into(),
                         new: n.cid().into(),
-                        children: diff_headers(h.as_ref(), n.as_ref(), keys)?,
+                        children: crate::deep(|| diff_headers(h.as_ref(), n.as_ref(), keys))?,
                     },
                 );
             }

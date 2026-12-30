@@ -268,7 +268,7 @@ pub fn walk_owned_subtree(
     let mut edges = BTreeMap::new();
     for child in children {
         *edges.entry(child.cid().to_owned()).or_insert(0) += 1;
-        walk_owned_subtree(child, visited, keys, visit)?
+        crate::deep(|| walk_owned_subtree(child, visited, keys, visit))?
     }
     visit(root.cid(), &edges);
     Ok(())

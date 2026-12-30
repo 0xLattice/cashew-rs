@@ -19,6 +19,18 @@ pub struct RadixNode<V> {
     #[serde(with = "children_wire")]
     pub children: Vec<Entry<Header<RadixNode<V>>>>,
 }
+/// Lets go of the nodes below one at a time, so that a deep tree is freed in
+/// no more stack than a shallow one.
+impl<V> Drop for RadixNode<V> {
+    fn drop(&mut self) {
+        let mut below = std::mem::take(&mut self.children);
+        while let Some(entry) = below.pop() {
+            if let Some(mut node) = entry.value.node.and_then(Arc::into_inner) {
+                below.append(&mut node.children);
+            }
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct MerkleDictionary<V> {
@@ -132,6 +144,16 @@ struct Place {
     parent: Option<usize>,
     child: usize,
 }
+impl<V> Drop for Opened<V> {
+    fn drop(&mut self) {
+        let mut below = std::mem::take(&mut self.children);
+        while let Some(entry) = below.pop() {
+            if let Branch::Open(mut node) = entry.value {
+                below.append(&mut node.children);
+            }
+        }
+    }
+}
 struct Loaded<V> {
     node: Arc<RadixNode<V>>,
     place: Place,
@@ -157,12 +179,13 @@ fn close<V: Serialize>(
     for Entry { key, value } in children {
         let value = match value {
             Branch::Closed(header, _) => header,
-            Branch::Open(node) => {
-                let encryption = node.encryption_info;
+            Branch::Open(mut node) => {
+                let encryption = node.encryption_info.take();
+                let children = std::mem::take(&mut node.children);
                 let node = RadixNode {
-                    prefix: node.prefix,
-                    value: node.value,
-                    children: close(node.children, keys)?,
+                    prefix: std::mem::take(&mut node.prefix),
+                    value: node.value.take(),
+                    children: crate::deep(|| close(children, keys))?,
                 };
                 commit(encryption.as_ref(), node, keys)?
             }
@@ -318,7 +341,8 @@ fn mutate<V: Clone>(
         let leading = first(remaining)?;
         match node.children.iter().position(|e| eq(&e.key, leading)) {
             Some(i) => {
-                if !mutate(&mut node.children[i].value, remaining, op, loads, load)? {
+                if !crate::deep(|| mutate(&mut node.children[i].value, remaining, op, loads, load))?
+                {
                     node.children.remove(i);
                 }
             }
@@ -425,7 +449,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
                 {
                     out.push((path.clone(), value.clone()));
                 }
-                walk(&node.children, &path, after, limit, out)?;
+                crate::deep(|| walk(&node.children, &path, after, limit, out))?;
             }
             Ok(())
         }
@@ -471,7 +495,7 @@ fn get_node<'a, V: Serialize>(
         .iter()
         .find(|e| eq(&e.key, first(remaining).unwrap()))
     {
-        Some(e) => get_node(loaded_with_keys(&e.value, keys)?, remaining, keys),
+        Some(e) => crate::deep(|| get_node(loaded_with_keys(&e.value, keys)?, remaining, keys)),
         None => Ok(None),
     }
 }
@@ -485,7 +509,7 @@ fn collect<V: Clone + Serialize>(
         out.insert(key.clone(), v.clone());
     }
     for child in &node.children {
-        collect(loaded(&child.value)?, &key, out)?
+        crate::deep(|| collect(loaded(&child.value)?, &key, out))?
     }
     Ok(())
 }
@@ -495,7 +519,7 @@ fn store_node<V: Serialize>(
 ) -> Result<(), Error> {
     out.insert(h.raw_cid.clone(), h.bytes(None)?);
     for e in &loaded(h)?.children {
-        store_node(&e.value, out)?
+        crate::deep(|| store_node(&e.value, out))?
     }
     Ok(())
 }
@@ -507,7 +531,7 @@ fn proof_node<V: Clone + Serialize>(
     let remaining = strip(key, &node.prefix).unwrap_or("");
     for entry in &mut node.children {
         entry.value = if !remaining.is_empty() && eq(&entry.key, first(remaining)?) {
-            proof_node(&entry.value, remaining)?
+            crate::deep(|| proof_node(&entry.value, remaining))?
         } else {
             entry.value.removing_node()
         };
@@ -586,7 +610,7 @@ fn resolve_children<V: Clone + Serialize + DeserializeOwned>(
                 None => {}
             }
         }
-        resolve_children(&mut node.children, deeper, source, values)?;
+        crate::deep(|| resolve_children(&mut node.children, deeper, source, values))?;
         header.node = Some(Arc::new(node));
     }
     Ok(())
@@ -603,7 +627,7 @@ fn resolve_node<V: Clone + Serialize + DeserializeOwned>(
         if key.is_none()
             || remaining.is_some_and(|r| !r.is_empty() && first(r).is_ok_and(|c| eq(c, &e.key)))
         {
-            e.value = resolve_node(&e.value, remaining, source)?
+            e.value = crate::deep(|| resolve_node(&e.value, remaining, source))?
         }
     }
     out.node = Some(Arc::new(node));
@@ -775,7 +799,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
             if let Some(node) = &h.node {
                 out.insert(h.raw_cid.clone(), h.bytes(None)?);
                 for e in &node.children {
-                    collect(&e.value, out)?
+                    crate::deep(|| collect(&e.value, out))?
                 }
             }
             Ok(())
@@ -847,7 +871,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
             let mut changed = false;
             for e in &mut node.children {
                 let old = e.value.raw_cid.clone();
-                e.value = walk(&e.value, &path, plan, keys)?;
+                e.value = crate::deep(|| walk(&e.value, &path, plan, keys))?;
                 changed |= old != e.value.raw_cid;
             }
             if let Some(key) = selected {
@@ -882,7 +906,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
                 node.value = Some(f(&path, v)?)
             }
             for e in &mut node.children {
-                e.value = walk(&e.value, &path, keys, f)?
+                e.value = crate::deep(|| walk(&e.value, &path, keys, f))?
             }
             if crate::cbor::encode(&node)? == crate::cbor::encode(loaded_with_keys(h, keys)?)? {
                 let mut out = h.clone();
@@ -917,7 +941,7 @@ impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
             let mut out = h.resolve(source, key.as_ref())?;
             let mut node = loaded_with_keys(&out, keys)?.clone();
             for e in &mut node.children {
-                e.value = walk(&e.value, source, keys)?
+                e.value = crate::deep(|| walk(&e.value, source, keys))?
             }
             out.node = Some(Arc::new(node));
             Ok(out)
@@ -995,7 +1019,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
                 node.value = Some(f(&path, v)?)
             }
             for e in &mut node.children {
-                e.value = walk(&e.value, &path, keys, f)?
+                e.value = crate::deep(|| walk(&e.value, &path, keys, f))?
             }
             let mut out = h.clone();
             out.node = Some(Arc::new(node));
@@ -1032,7 +1056,7 @@ impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
                 if !rest.is_empty() {
                     for e in &mut node.children {
                         if eq(&e.key, first(rest)?) {
-                            e.value = walk(&e.value, rest, source, keys)?
+                            e.value = crate::deep(|| walk(&e.value, rest, source, keys))?
                         }
                     }
                 }
@@ -1098,7 +1122,7 @@ impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
                     break;
                 }
                 if !before(&(path.clone() + &e.key), after) {
-                    e.value = walk(&e.value, &path, after, left, source, keys)?
+                    e.value = crate::deep(|| walk(&e.value, &path, after, left, source, keys))?
                 }
             }
             out.node = Some(Arc::new(node));
@@ -1144,7 +1168,7 @@ impl<V: Clone + Serialize + DeserializeOwned> MerkleDictionary<V> {
             let mut node = loaded_with_keys(h, keys)?.clone();
             let mut found = false;
             for e in &mut node.children {
-                found |= hydrate(&mut e.value, cid, source, keys)?
+                found |= crate::deep(|| hydrate(&mut e.value, cid, source, keys))?
             }
             if found {
                 h.node = Some(Arc::new(node))
@@ -1189,7 +1213,7 @@ impl<V: Clone + Serialize> MerkleDictionary<V> {
                 out.insert(path.clone(), v.clone());
             }
             for e in &node.children {
-                collect(&e.value, &path, keys, out)?
+                crate::deep(|| collect(&e.value, &path, keys, out))?
             }
             Ok(())
         }
